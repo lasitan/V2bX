@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"github.com/InazumaV/V2bX/agent"
 	"github.com/InazumaV/V2bX/conf"
 	vCore "github.com/InazumaV/V2bX/core"
 	"github.com/InazumaV/V2bX/limiter"
@@ -74,17 +76,44 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		return
 	}
 	log.Info("Core ", vc.Type(), " started")
-	nodes := node.New()
-	err = nodes.Start(c.NodeConfig, vc)
-	if err != nil {
-		log.WithField("err", err).Error("Run nodes failed")
-		_ = vc.Close()
-		return
+
+	agentMode := detectAgentMode(c)
+
+	var nodes *node.Node
+	var runtime *agent.Runtime
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if agentMode {
+		runtime = agent.NewRuntime(c.AgentConfig, vc, c.DefaultNodeOptions(), c.LegacyNodeOptions())
+		runtime.SetCoreRestarter(func() error {
+			return restartCoreForAgent(c, &vc, runtime)
+		})
+		runtime.StartReporter(ctx)
+		go func() {
+			if runErr := runtime.Run(ctx); runErr != nil && ctx.Err() == nil {
+				log.WithField("err", runErr).Error("agent wss stopped")
+			}
+		}()
+		log.WithFields(log.Fields{
+			"machine_id": c.AgentConfig.MachineID,
+			"api_host":   c.AgentConfig.APIHost,
+			"legacy_nodes": len(c.LegacyNodeOptions()),
+		}).Info("Agent WSS v2 enabled (inherited local node options; UniProxy polling off)")
+	} else {
+		nodes = node.New()
+		err = nodes.Start(c.NodeConfig, vc)
+		if err != nil {
+			log.WithField("err", err).Error("Run nodes failed")
+			_ = vc.Close()
+			return
+		}
+		log.Info("Nodes started")
 	}
-	log.Info("Nodes started")
+
 	xdns := os.Getenv("XRAY_DNS_PATH")
 	sdns := os.Getenv("SING_DNS_PATH")
-	if watch {
+	if watch && !agentMode {
 		err = c.Watch(config, xdns, sdns, func() {
 			nodes.Close()
 			err = vc.Close()
@@ -117,28 +146,40 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			return
 		}
 	}
+
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1)
 	for {
 		sig := <-osSignals
 		if sig == syscall.SIGUSR1 {
-			err := restartCoreOnly(c, &vc, nodes)
-			writeDNSFlushResult(dnsFlushResultPath, err)
-			if err != nil {
-				log.WithField("err", err).Warn("Core-only restart failed")
+			var restartErr error
+			if agentMode {
+				restartErr = restartCoreForAgent(c, &vc, runtime)
 			} else {
-				log.Info("Core restarted (nodes and panel tasks kept running)")
+				restartErr = restartCoreOnly(c, &vc, nodes)
+			}
+			writeDNSFlushResult(dnsFlushResultPath, restartErr)
+			if restartErr != nil {
+				log.WithField("err", restartErr).Warn("Core-only restart failed")
+			} else {
+				log.Info("Core restarted (control plane kept running)")
 			}
 			continue
 		}
 		break
 	}
 
+	cancel()
 	shutdownTimeout := 3 * time.Second
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
-		nodes.Close()
+		if runtime != nil {
+			runtime.Close()
+		}
+		if nodes != nil {
+			nodes.Close()
+		}
 		_ = vc.Close()
 	}()
 	select {
@@ -148,4 +189,28 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		log.WithField("timeout", shutdownTimeout.String()).Warn("Shutdown timeout, force exit")
 		os.Exit(0)
 	}
+}
+
+func restartCoreForAgent(c *conf.Conf, vc *vCore.Core, runtime *agent.Runtime) error {
+	if *vc != nil {
+		if err := (*vc).Close(); err != nil {
+			log.WithField("err", err).Warn("close old core before agent restart")
+		}
+	}
+	next, err := vCore.NewCore(c.CoresConfig)
+	if err != nil {
+		return err
+	}
+	if err = next.Start(); err != nil {
+		_ = next.Close()
+		return err
+	}
+	*vc = next
+	if runtime != nil {
+		runtime.SetCore(next)
+		if err := runtime.ReattachAll(); err != nil {
+			return err
+		}
+	}
+	return nil
 }

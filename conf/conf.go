@@ -14,6 +14,7 @@ type Conf struct {
 	LogConfig   LogConfig    `json:"Log"`
 	CoresConfig []CoreConfig `json:"Cores"`
 	NodeConfig  []NodeConfig `json:"Nodes"`
+	AgentConfig AgentConfig  `json:"Agent"`
 }
 
 func New() *Conf {
@@ -42,6 +43,6 @@ func (p *Conf) LoadFromPath(filePath string) error {
 	if err != nil {
 		return fmt.Errorf("unmarshal config error: %s", err)
 	}
-
+	p.NormalizeAgent()
 	return nil
 }

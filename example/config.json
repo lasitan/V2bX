@@ -18,6 +18,11 @@
       "OriginalPath": "/etc/V2bX/sing_origin.json"
     }
   ],
+  "Agent": {
+    "Mode": "auto",
+    "Path": "/api/agent/ws",
+    "ProbeTimeoutSec": 5
+  },
   "Nodes": [
     {
       "Core": "sing",
