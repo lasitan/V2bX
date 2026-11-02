@@ -7,19 +7,18 @@ import (
 )
 
 const (
-	AgentModeAuto = "auto" // probe WSS, fallback UniProxy
-	AgentModeWSS  = "wss"  // force WSS (still fallback if probe fails)
+	AgentModeAuto = "auto" // probe WSS once; on success lock to wss; else UniProxy HTTP
+	AgentModeWSS  = "wss"  // Agent WSS only; never fall back to UniProxy HTTP
 	AgentModeHTTP = "http" // force UniProxy
 )
 
 // AgentConfig controls Agent WSS v2 vs UniProxy HTTP.
 //
-// Seamless upgrade:
-//   - Omit Agent → Mode=auto, inherit Nodes, probe WSS at startup.
-//   - Mode=http → never use WSS.
-//   - Mode=wss or Enabled=true → prefer WSS.
-//   - ApiHost/Token/Core inherited from Nodes when empty.
-//   - MachineID may come from config, env V2BX_MACHINE_ID, or first NodeID candidate.
+// After a successful WSS auth, the running process persists Mode=wss and removes
+// Nodes from the config file — panel-owned fields must not remain as local entries.
+//
+// Local config while on WSS should only keep Log / Cores / Agent credentials.
+// Node listen/protocol/users/certs come from panel snapshot/pushes.
 type AgentConfig struct {
 	Enabled   bool   `json:"Enabled"`
 	Mode      string `json:"Mode"` // auto | wss | http
@@ -53,7 +52,8 @@ func (a AgentConfig) HasProbeCredentials() bool {
 	return strings.TrimSpace(a.APIHost) != "" && a.MachineID > 0 && strings.TrimSpace(a.Token) != ""
 }
 
-// NormalizeAgent fills Agent fields from Nodes/Cores/env for seamless upgrades.
+// NormalizeAgent fills Agent fields from Nodes/Cores/env for first-time upgrade.
+// Nodes are only a bootstrap source; once Mode=wss is persisted they are removed.
 func (p *Conf) NormalizeAgent() {
 	a := &p.AgentConfig
 	if a.Path == "" {
@@ -102,7 +102,7 @@ func (p *Conf) NormalizeAgent() {
 			a.Token = v
 		}
 	}
-	// Migration candidate: many panels map one machine to one node.
+	// Bootstrap only: candidate machine id from first NodeID when upgrading old configs.
 	if a.MachineID <= 0 && first != nil && first.ApiConfig.NodeID > 0 {
 		a.MachineID = first.ApiConfig.NodeID
 	}
@@ -137,24 +137,9 @@ func (p *Conf) MachineIDCandidates() []int {
 	return out
 }
 
-// LegacyNodeOptions maps old Nodes[].NodeID → Options for Agent apply (cert/listen/limits).
-func (p *Conf) LegacyNodeOptions() map[int]Options {
-	out := make(map[int]Options, len(p.NodeConfig))
-	for i := range p.NodeConfig {
-		n := p.NodeConfig[i]
-		if n.ApiConfig.NodeID <= 0 {
-			continue
-		}
-		out[n.ApiConfig.NodeID] = n.Options
-	}
-	return out
-}
-
-// DefaultNodeOptions returns a template Options from the first legacy node, or safe defaults.
-func (p *Conf) DefaultNodeOptions() Options {
-	if len(p.NodeConfig) > 0 {
-		return p.NodeConfig[0].Options
-	}
+// AgentLocalOptions returns machine-local Options that are NOT panel-owned.
+// Protocol / users / cert material must come from the panel over WSS.
+func (p *Conf) AgentLocalOptions() Options {
 	return Options{
 		ListenIP:   "0.0.0.0",
 		SendIP:     "0.0.0.0",
@@ -162,4 +147,13 @@ func (p *Conf) DefaultNodeOptions() Options {
 		CoreName:   p.AgentConfig.CoreName,
 		CertConfig: NewCertConfig(),
 	}
+}
+
+// DefaultNodeOptions returns a template Options from the first legacy node, or safe defaults.
+// Used only by UniProxy HTTP path.
+func (p *Conf) DefaultNodeOptions() Options {
+	if len(p.NodeConfig) > 0 {
+		return p.NodeConfig[0].Options
+	}
+	return p.AgentLocalOptions()
 }

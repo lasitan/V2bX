@@ -31,6 +31,7 @@ type Client struct {
 	sendCh   chan Frame
 	authed   bool
 	revision *RevisionStore
+	onAuthOK func()
 }
 
 func NewClient(cfg ClientConfig, revision *RevisionStore) *Client {
@@ -55,6 +56,11 @@ func NewClient(cfg ClientConfig, revision *RevisionStore) *Client {
 
 func (c *Client) On(typ string, h Handler) {
 	c.handlers[typ] = h
+}
+
+// SetOnAuthOK registers a callback invoked once per session after auth_ok.
+func (c *Client) SetOnAuthOK(fn func()) {
+	c.onAuthOK = fn
 }
 
 func (c *Client) Revision() *RevisionStore {
@@ -293,8 +299,12 @@ func (c *Client) dispatch(frame Frame) error {
 	case TypeAuthOK:
 		c.mu.Lock()
 		c.authed = true
+		cb := c.onAuthOK
 		c.mu.Unlock()
 		log.WithField("machine_id", c.cfg.MachineID).Info("agent wss authenticated")
+		if cb != nil {
+			cb()
+		}
 	case TypeAuthFail:
 		var p AuthFailPayload
 		_ = frame.DecodePayload(&p)

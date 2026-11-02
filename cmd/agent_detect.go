@@ -10,7 +10,9 @@ import (
 )
 
 // detectAgentMode probes panel WSS and decides whether to use Agent control plane.
-func detectAgentMode(c *conf.Conf) bool {
+// Mode=wss never falls back to UniProxy HTTP. Mode=auto falls back only before first success;
+// a successful auth persists Mode=wss and strips Nodes from the config file.
+func detectAgentMode(c *conf.Conf, configPath string) bool {
 	mode := c.AgentConfig.ResolvedMode()
 	switch mode {
 	case conf.AgentModeHTTP:
@@ -20,13 +22,14 @@ func detectAgentMode(c *conf.Conf) bool {
 	default:
 		mode = conf.AgentModeAuto
 	}
+	forceWSS := mode == conf.AgentModeWSS
 
 	if c.AgentConfig.APIHost == "" || c.AgentConfig.Token == "" {
-		if mode == conf.AgentModeWSS {
-			log.Warn("Agent mode=wss but ApiHost/Token missing; fallback UniProxy HTTP")
-		} else {
-			log.Debug("Agent auto-detect skipped: no ApiHost/Token from config/Nodes")
+		if forceWSS {
+			log.Error("Agent mode=wss but ApiHost/Token missing; refusing UniProxy HTTP")
+			return true
 		}
+		log.Debug("Agent auto-detect skipped: no ApiHost/Token from config/Nodes")
 		return false
 	}
 
@@ -36,6 +39,10 @@ func detectAgentMode(c *conf.Conf) bool {
 	}
 	candidates := c.MachineIDCandidates()
 	if len(candidates) == 0 {
+		if forceWSS {
+			log.Warn("Agent mode=wss: no MachineID candidate; staying on WSS (no HTTP fallback)")
+			return true
+		}
 		log.WithField("mode", mode).Warn("Agent probe skipped: no MachineID/NodeID candidate")
 		return false
 	}
@@ -52,24 +59,37 @@ func detectAgentMode(c *conf.Conf) bool {
 		if res.OK {
 			c.AgentConfig.MachineID = mid
 			c.AgentConfig.Enabled = true
+			c.AgentConfig.Mode = conf.AgentModeWSS
+			persistAgentLock(configPath, c.AgentConfig)
 			log.WithFields(log.Fields{
 				"mode":       mode,
 				"machine_id": mid,
 				"api_host":   c.AgentConfig.APIHost,
-			}).Info("Agent WSS detected and authenticated")
+			}).Info("Agent WSS detected and authenticated; locked Mode=wss (Nodes removed from config)")
 			return true
 		}
 		lastReason = res.Reason
 		log.WithFields(log.Fields{
 			"machine_id": mid,
 			"reason":     res.Reason,
-		}).Debug("Agent WSS probe failed for candidate")
+		}).Info("Agent WSS probe failed for candidate")
 	}
 
-	if mode == conf.AgentModeWSS {
-		log.WithField("reason", lastReason).Warn("Agent mode=wss probe failed; fallback UniProxy HTTP")
-	} else {
-		log.WithField("reason", lastReason).Info("Agent WSS unavailable; using UniProxy HTTP")
+	if forceWSS {
+		log.WithField("reason", lastReason).Warn("Agent mode=wss probe failed; staying on WSS (no HTTP fallback)")
+		return true
 	}
+	log.WithField("reason", lastReason).Info("Agent WSS unavailable; using UniProxy HTTP")
 	return false
+}
+
+func persistAgentLock(configPath string, a conf.AgentConfig) {
+	if configPath == "" {
+		return
+	}
+	if err := conf.PersistAgentControlPlane(configPath, a); err != nil {
+		log.WithField("err", err).Warn("persist Agent Mode=wss failed")
+		return
+	}
+	log.WithField("path", configPath).Info("config locked to Agent WSS (Mode=wss, Nodes cleared)")
 }

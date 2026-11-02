@@ -84,3 +84,21 @@ func TestMachineIDCandidates(t *testing.T) {
 		t.Fatalf("%v", ids)
 	}
 }
+
+func TestAgentLocalOptionsIgnoresNodes(t *testing.T) {
+	c := New()
+	c.AgentConfig.Core = "sing"
+	c.NodeConfig = []NodeConfig{{
+		Options: Options{
+			ListenIP:   "127.0.0.1",
+			CertConfig: &CertConfig{CertMode: "file", CertFile: "/tmp/a.cer"},
+		},
+	}}
+	opts := c.AgentLocalOptions()
+	if opts.ListenIP != "0.0.0.0" {
+		t.Fatalf("ListenIP=%q", opts.ListenIP)
+	}
+	if opts.CertConfig == nil || opts.CertConfig.CertMode != "none" {
+		t.Fatalf("CertConfig=%+v", opts.CertConfig)
+	}
+}

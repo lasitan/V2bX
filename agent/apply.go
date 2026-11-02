@@ -5,7 +5,6 @@ import (
 
 	apiagent "github.com/InazumaV/V2bX/api/agent"
 	"github.com/InazumaV/V2bX/api/panel"
-	"github.com/InazumaV/V2bX/conf"
 	vCore "github.com/InazumaV/V2bX/core"
 	"github.com/InazumaV/V2bX/limiter"
 	log "github.com/sirupsen/logrus"
@@ -37,30 +36,6 @@ func (r *Runtime) upsertNode(snap apiagent.NodeSnapshot) error {
 	return r.upsertNodeLocked(snap)
 }
 
-// optionsForNode reuses legacy Nodes Options (cert/listen/limits) when NodeID matches.
-func (r *Runtime) optionsForNode(nodeID int) conf.Options {
-	if opt, ok := r.legacyOptions[nodeID]; ok {
-		merged := opt
-		if merged.ListenIP == "" {
-			merged.ListenIP = r.options.ListenIP
-		}
-		if merged.SendIP == "" {
-			merged.SendIP = r.options.SendIP
-		}
-		if merged.Core == "" {
-			merged.Core = r.options.Core
-		}
-		if merged.CoreName == "" {
-			merged.CoreName = r.options.CoreName
-		}
-		if merged.CertConfig == nil {
-			merged.CertConfig = r.options.CertConfig
-		}
-		return merged
-	}
-	return r.options
-}
-
 func (r *Runtime) upsertNodeLocked(snap apiagent.NodeSnapshot) error {
 	info, err := snap.ToPanelNode(r.baseConfig.PushInterval, r.baseConfig.PullInterval)
 	if err != nil {
@@ -89,7 +64,8 @@ func (r *Runtime) upsertNodeLocked(snap apiagent.NodeSnapshot) error {
 		return nil
 	}
 
-	opts := r.optionsForNode(snap.ID)
+	// Fully trust panel snapshot; local Options are only machine defaults (listen/core).
+	opts := r.options
 	l := limiter.AddLimiter(tag, &opts.LimitConfig, users, map[int]int{})
 	if err := l.UpdateRule(&info.Rules); err != nil {
 		limiter.DeleteLimiter(tag)

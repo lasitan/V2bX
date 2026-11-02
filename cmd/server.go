@@ -77,7 +77,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	}
 	log.Info("Core ", vc.Type(), " started")
 
-	agentMode := detectAgentMode(c)
+	agentMode := detectAgentMode(c, config)
 
 	var nodes *node.Node
 	var runtime *agent.Runtime
@@ -85,9 +85,13 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	defer cancel()
 
 	if agentMode {
-		runtime = agent.NewRuntime(c.AgentConfig, vc, c.DefaultNodeOptions(), c.LegacyNodeOptions())
+		runtime = agent.NewRuntime(c.AgentConfig, vc, c.AgentLocalOptions())
 		runtime.SetCoreRestarter(func() error {
 			return restartCoreForAgent(c, &vc, runtime)
+		})
+		runtime.SetOnAuthed(func() {
+			c.AgentConfig.Mode = conf.AgentModeWSS
+			persistAgentLock(config, c.AgentConfig)
 		})
 		runtime.StartReporter(ctx)
 		go func() {
@@ -98,8 +102,8 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		log.WithFields(log.Fields{
 			"machine_id": c.AgentConfig.MachineID,
 			"api_host":   c.AgentConfig.APIHost,
-			"legacy_nodes": len(c.LegacyNodeOptions()),
-		}).Info("Agent WSS v2 enabled (inherited local node options; UniProxy polling off)")
+			"mode":       c.AgentConfig.ResolvedMode(),
+		}).Info("Agent WSS v2 enabled (panel is source of truth; UniProxy HTTP off)")
 	} else {
 		nodes = node.New()
 		err = nodes.Start(c.NodeConfig, vc)

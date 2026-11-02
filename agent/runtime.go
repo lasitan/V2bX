@@ -17,17 +17,17 @@ import (
 )
 
 type Runtime struct {
-	cfg             conf.AgentConfig
-	core            vCore.Core
-	client          *apiagent.Client
-	startedAt       time.Time
-	mu              sync.Mutex
-	mode            string
-	nodes           map[int]*managedNode
-	baseConfig      apiagent.BaseConfig
-	options         conf.Options
-	legacyOptions   map[int]conf.Options
-	onCoreRestart   func() error
+	cfg           conf.AgentConfig
+	core          vCore.Core
+	client        *apiagent.Client
+	startedAt     time.Time
+	mu            sync.Mutex
+	mode          string
+	nodes         map[int]*managedNode
+	baseConfig    apiagent.BaseConfig
+	options       conf.Options
+	onCoreRestart func() error
+	onAuthed      func()
 }
 
 type managedNode struct {
@@ -39,8 +39,8 @@ type managedNode struct {
 	limiter  *limiter.Limiter
 }
 
-func NewRuntime(cfg conf.AgentConfig, core vCore.Core, defaultOpts conf.Options, legacy map[int]conf.Options) *Runtime {
-	opts := defaultOpts
+func NewRuntime(cfg conf.AgentConfig, core vCore.Core, localOpts conf.Options) *Runtime {
+	opts := localOpts
 	if opts.ListenIP == "" {
 		opts.ListenIP = "0.0.0.0"
 	}
@@ -59,17 +59,13 @@ func NewRuntime(cfg conf.AgentConfig, core vCore.Core, defaultOpts conf.Options,
 	if opts.Core == "" {
 		opts.Core = "sing"
 	}
-	if legacy == nil {
-		legacy = map[int]conf.Options{}
-	}
 	r := &Runtime{
-		cfg:           cfg,
-		core:          core,
-		startedAt:     time.Now(),
-		mode:          "normal",
-		nodes:         make(map[int]*managedNode),
-		options:       opts,
-		legacyOptions: legacy,
+		cfg:       cfg,
+		core:      core,
+		startedAt: time.Now(),
+		mode:      "normal",
+		nodes:     make(map[int]*managedNode),
+		options:   opts,
 	}
 	r.client = apiagent.NewClient(apiagent.ClientConfig{
 		APIHost:   cfg.APIHost,
@@ -77,12 +73,22 @@ func NewRuntime(cfg conf.AgentConfig, core vCore.Core, defaultOpts conf.Options,
 		Token:     cfg.Token,
 		Path:      cfg.Path,
 	}, apiagent.NewRevisionStore(0))
+	r.client.SetOnAuthOK(func() {
+		if r.onAuthed != nil {
+			r.onAuthed()
+		}
+	})
 	r.registerHandlers()
 	return r
 }
 
 func (r *Runtime) SetCoreRestarter(fn func() error) {
 	r.onCoreRestart = fn
+}
+
+// SetOnAuthed runs after each successful WSS auth (e.g. persist Mode=wss).
+func (r *Runtime) SetOnAuthed(fn func()) {
+	r.onAuthed = fn
 }
 
 func (r *Runtime) SetCore(core vCore.Core) {

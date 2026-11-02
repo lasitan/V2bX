@@ -20,34 +20,11 @@
   ],
   "Agent": {
     "Mode": "auto",
+    "ApiHost": "https://panel.example.com",
+    "MachineID": 1,
+    "Token": "replace-with-agent-token",
     "Path": "/api/agent/ws",
-    "ProbeTimeoutSec": 5
-  },
-  "Nodes": [
-    {
-      "Core": "sing",
-      "ApiHost": "http://127.0.0.1",
-      "ApiKey": "test",
-      "NodeID": 33,
-      "NodeType": "shadowsocks",
-      "Timeout": 30,
-      "ListenIP": "0.0.0.0",
-      "SendIP": "0.0.0.0",
-      "DeviceOnlineMinTraffic": 200,
-      "MinReportTraffic": 0,
-      "TCPFastOpen": false,
-      "SniffEnabled": true,
-      "CertConfig": {
-        "CertMode": "self",
-        "RejectUnknownSni": false,
-        "CertDomain": "example.com",
-        "CertFile": "/etc/V2bX/fullchain.cer",
-        "KeyFile": "/etc/V2bX/cert.key",
-        "Provider": "cloudflare",
-        "DNSEnv": {
-          "EnvName": "env1"
-        }
-      }
-    }
-  ]
+    "ProbeTimeoutSec": 5,
+    "Core": "sing"
+  }
 }
