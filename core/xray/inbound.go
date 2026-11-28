@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 
 	"github.com/InazumaV/V2bX/api/panel"
+	"github.com/InazumaV/V2bX/common/camouflage"
 	"github.com/InazumaV/V2bX/conf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
@@ -156,6 +157,24 @@ func buildV2ray(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *coreCon
 	if nodeInfo.Type == "vless" {
 		//Set vless
 		inbound.Protocol = "vless"
+		// Auto-enable camouflage HTTP fallback for WS when no explicit fallback configured.
+		if !config.XrayOptions.EnableFallback && v.Network == "ws" {
+			camoCfg := &camouflage.Config{Type: "string"}
+			if len(v.NetworkSettings) > 0 {
+				var raw map[string]any
+				if err := json.Unmarshal(v.NetworkSettings, &raw); err == nil {
+					camoCfg = camouflage.ParseFromMap(raw)
+				}
+			}
+			if camouflage.Enabled(camoCfg) {
+				if addr, err := camouflage.EnsureLocalHTTP(camoCfg); err == nil {
+					config.XrayOptions.EnableFallback = true
+					config.XrayOptions.FallBackConfigs = []conf.FallBackConfigForXray{{
+						Dest: addr,
+					}}
+				}
+			}
+		}
 		if config.XrayOptions.EnableFallback {
 			// Set fallback
 			fallbackConfigs, err := buildVlessFallbacks(config.XrayOptions.FallBackConfigs)

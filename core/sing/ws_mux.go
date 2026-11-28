@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/InazumaV/V2bX/common/camouflage"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -28,6 +29,7 @@ type wsRouteKey struct {
 type wsRoute struct {
 	backendAddr string
 	tag         string
+	camouflage  *camouflage.Config
 }
 
 type wsMuxManager struct {
@@ -99,9 +101,12 @@ func (m *wsMuxManager) Ensure(listenIP string, port uint16) (*wsMuxServer, error
 	return s, nil
 }
 
-func (m *wsMuxManager) Register(tag string, listenIP string, port uint16, host string, path string, backendAddr string) error {
+func (m *wsMuxManager) Register(tag string, listenIP string, port uint16, host string, path string, backendAddr string, camo *camouflage.Config) error {
 	if path == "" {
 		path = "/"
+	}
+	if camo == nil {
+		camo = &camouflage.Config{Type: "string"}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -118,7 +123,7 @@ func (m *wsMuxManager) Register(tag string, listenIP string, port uint16, host s
 		s.mu.Unlock()
 		return fmt.Errorf("ws mux route conflict host=%s path=%s already used by tag=%s", rKey.host, rKey.path, old.tag)
 	}
-	s.routes[rKey] = wsRoute{backendAddr: backendAddr, tag: tag}
+	s.routes[rKey] = wsRoute{backendAddr: backendAddr, tag: tag, camouflage: camo}
 	s.mu.Unlock()
 
 	m.tagMap[tag] = wsMuxTagBinding{key: key, route: rKey}
@@ -211,8 +216,27 @@ func (s *wsMuxServer) handleConn(c net.Conn) {
 	if !ok {
 		route, ok = s.routes[wsRouteKey{host: "*", path: "*"}]
 	}
-	s.mu.RUnlock()
+	// pick any camouflage for unmatched paths
+	var fallbackCamo *camouflage.Config
 	if !ok {
+		for _, r := range s.routes {
+			if r.camouflage != nil {
+				fallbackCamo = r.camouflage
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	isUpgrade := camouflage.IsWebSocketUpgrade(head)
+	if !ok || !isUpgrade {
+		camo := fallbackCamo
+		if ok && route.camouflage != nil {
+			camo = route.camouflage
+		}
+		if camouflage.Enabled(camo) {
+			_ = camouflage.Serve(c, camo, path)
+		}
 		return
 	}
 

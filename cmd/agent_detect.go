@@ -9,24 +9,24 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// detectAgentMode probes panel WSS and decides whether to use Agent control plane.
-// Mode=wss never falls back to UniProxy HTTP. Mode=auto falls back only before first success;
-// a successful auth persists Mode=wss and strips Nodes from the config file.
+// detectAgentMode probes panel gRPC and decides whether to use Agent control plane.
+// UniProxy HTTP has been removed: mode=http is refused; auto falls back only means
+// "keep retrying gRPC" when credentials exist, otherwise refuse to start HTTP nodes.
 func detectAgentMode(c *conf.Conf, configPath string) bool {
 	mode := c.AgentConfig.ResolvedMode()
 	switch mode {
 	case conf.AgentModeHTTP:
-		log.Info("Agent mode=http, using UniProxy HTTP")
-		return false
-	case conf.AgentModeWSS, conf.AgentModeAuto:
+		log.Error("Agent mode=http is no longer supported (UniProxy HTTP removed); forcing gRPC")
+		return true
+	case conf.AgentModeGRPC, conf.AgentModeAuto:
 	default:
 		mode = conf.AgentModeAuto
 	}
-	forceWSS := mode == conf.AgentModeWSS
+	forceGRPC := mode == conf.AgentModeGRPC
 
 	if c.AgentConfig.APIHost == "" || c.AgentConfig.Token == "" {
-		if forceWSS {
-			log.Error("Agent mode=wss but ApiHost/Token missing; refusing UniProxy HTTP")
+		if forceGRPC {
+			log.Error("Agent mode=grpc but ApiHost/Token missing")
 			return true
 		}
 		log.Debug("Agent auto-detect skipped: no ApiHost/Token from config/Nodes")
@@ -39,8 +39,8 @@ func detectAgentMode(c *conf.Conf, configPath string) bool {
 	}
 	candidates := c.MachineIDCandidates()
 	if len(candidates) == 0 {
-		if forceWSS {
-			log.Warn("Agent mode=wss: no MachineID candidate; staying on WSS (no HTTP fallback)")
+		if forceGRPC {
+			log.Warn("Agent mode=grpc: no MachineID candidate; staying on gRPC")
 			return true
 		}
 		log.WithField("mode", mode).Warn("Agent probe skipped: no MachineID/NodeID candidate")
@@ -54,33 +54,36 @@ func detectAgentMode(c *conf.Conf, configPath string) bool {
 			APIHost:   c.AgentConfig.APIHost,
 			MachineID: mid,
 			Token:     c.AgentConfig.Token,
-			Path:      c.AgentConfig.Path,
+			GrpcPort:  c.AgentConfig.GrpcPort,
+			Insecure:  c.AgentConfig.Insecure,
 		}, timeout)
 		if res.OK {
 			c.AgentConfig.MachineID = mid
 			c.AgentConfig.Enabled = true
-			c.AgentConfig.Mode = conf.AgentModeWSS
+			c.AgentConfig.Mode = conf.AgentModeGRPC
 			persistAgentLock(configPath, c.AgentConfig)
 			log.WithFields(log.Fields{
 				"mode":       mode,
 				"machine_id": mid,
 				"api_host":   c.AgentConfig.APIHost,
-			}).Info("Agent WSS detected and authenticated; locked Mode=wss (Nodes removed from config)")
+				"grpc_port":  c.AgentConfig.GrpcPort,
+			}).Info("Agent gRPC detected and authenticated; locked Mode=grpc")
 			return true
 		}
 		lastReason = res.Reason
 		log.WithFields(log.Fields{
 			"machine_id": mid,
 			"reason":     res.Reason,
-		}).Info("Agent WSS probe failed for candidate")
+		}).Info("Agent gRPC probe failed for candidate")
 	}
 
-	if forceWSS {
-		log.WithField("reason", lastReason).Warn("Agent mode=wss probe failed; staying on WSS (no HTTP fallback)")
+	if forceGRPC {
+		log.WithField("reason", lastReason).Warn("Agent mode=grpc probe failed; staying on gRPC (no HTTP fallback)")
 		return true
 	}
-	log.WithField("reason", lastReason).Info("Agent WSS unavailable; using UniProxy HTTP")
-	return false
+	// Even in auto mode, do not fall back to UniProxy HTTP — keep trying gRPC path.
+	log.WithField("reason", lastReason).Warn("Agent gRPC unavailable; refusing UniProxy HTTP fallback")
+	return true
 }
 
 func persistAgentLock(configPath string, a conf.AgentConfig) {
@@ -88,8 +91,8 @@ func persistAgentLock(configPath string, a conf.AgentConfig) {
 		return
 	}
 	if err := conf.PersistAgentControlPlane(configPath, a); err != nil {
-		log.WithField("err", err).Warn("persist Agent Mode=wss failed")
+		log.WithField("err", err).Warn("persist Agent Mode=grpc failed")
 		return
 	}
-	log.WithField("path", configPath).Info("config locked to Agent WSS (Mode=wss, Nodes cleared)")
+	log.WithField("path", configPath).Info("config locked to Agent gRPC (Mode=grpc, Nodes cleared)")
 }

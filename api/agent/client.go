@@ -2,15 +2,25 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"net/http"
+	"net"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
+	agentv1 "github.com/InazumaV/V2bX/api/grpcagent/v1"
 	log "github.com/sirupsen/logrus"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding/gzip"
 )
+
+func init() {
+	_ = gzip.Name
+}
 
 type Handler func(frame Frame) error
 
@@ -18,14 +28,16 @@ type ClientConfig struct {
 	APIHost   string
 	MachineID int
 	Token     string
-	Path      string // default /api/agent/ws
+	Path      string // legacy WSS path (ignored for gRPC)
+	GrpcPort  int    // default 50051
+	Insecure  bool   // skip TLS verify / use plaintext when scheme is http
 }
 
 type Client struct {
 	cfg      ClientConfig
-	dialer   *websocket.Dialer
 	mu       sync.Mutex
-	conn     *websocket.Conn
+	conn     *grpc.ClientConn
+	stream   agentv1.AgentControl_ConnectClient
 	handlers map[string]Handler
 	closed   chan struct{}
 	sendCh   chan Frame
@@ -35,21 +47,17 @@ type Client struct {
 }
 
 func NewClient(cfg ClientConfig, revision *RevisionStore) *Client {
-	if cfg.Path == "" {
-		cfg.Path = "/api/agent/ws"
+	if cfg.GrpcPort <= 0 {
+		cfg.GrpcPort = 50051
 	}
 	if revision == nil {
 		revision = NewRevisionStore(0)
 	}
 	return &Client{
-		cfg: cfg,
-		dialer: &websocket.Dialer{
-			HandshakeTimeout: 15 * time.Second,
-			Proxy:            http.ProxyFromEnvironment,
-		},
+		cfg:      cfg,
 		handlers: make(map[string]Handler),
 		closed:   make(chan struct{}),
-		sendCh:   make(chan Frame, 128),
+		sendCh:   make(chan Frame, 256),
 		revision: revision,
 	}
 }
@@ -58,17 +66,12 @@ func (c *Client) On(typ string, h Handler) {
 	c.handlers[typ] = h
 }
 
-// SetOnAuthOK registers a callback invoked once per session after auth_ok.
 func (c *Client) SetOnAuthOK(fn func()) {
 	c.onAuthOK = fn
 }
 
 func (c *Client) Revision() *RevisionStore {
 	return c.revision
-}
-
-func (c *Client) wsURL() (string, error) {
-	return buildWSURL(c.cfg.APIHost, c.cfg.Path)
 }
 
 func (c *Client) Run(ctx context.Context) error {
@@ -85,7 +88,7 @@ func (c *Client) Run(ctx context.Context) error {
 		if err == nil || ctx.Err() != nil {
 			return err
 		}
-		log.WithField("err", err).Warn("agent wss session ended, reconnecting")
+		log.WithField("err", err).Warn("agent grpc session ended, reconnecting")
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -110,6 +113,10 @@ func (c *Client) Close() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.stream != nil {
+		_ = c.stream.CloseSend()
+		c.stream = nil
+	}
 	if c.conn != nil {
 		_ = c.conn.Close()
 		c.conn = nil
@@ -117,25 +124,54 @@ func (c *Client) Close() {
 }
 
 func (c *Client) session(ctx context.Context) error {
-	wsURL, err := c.wsURL()
+	target, useTLS, err := resolveGrpcTarget(c.cfg.APIHost, c.cfg.GrpcPort)
 	if err != nil {
 		return err
 	}
-	conn, _, err := c.dialer.DialContext(ctx, wsURL, nil)
-	if err != nil {
-		return fmt.Errorf("dial wss: %w", err)
+	dialOpts := []grpc.DialOption{
+		grpc.WithDefaultCallOptions(grpc.UseCompressor(gzip.Name)),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(32 * 1024 * 1024)),
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(32 * 1024 * 1024)),
 	}
+	if useTLS && !c.cfg.Insecure {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			MinVersion: tls.VersionTLS12,
+		})))
+	} else if useTLS && c.cfg.Insecure {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS12,
+		})))
+	} else {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+
+	conn, err := grpc.NewClient(target, dialOpts...)
+	if err != nil {
+		return fmt.Errorf("dial grpc: %w", err)
+	}
+	stream, err := agentv1.NewAgentControlClient(conn).Connect(ctx)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("connect stream: %w", err)
+	}
+
 	c.mu.Lock()
 	c.conn = conn
+	c.stream = stream
 	c.authed = false
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
-		if c.conn == conn {
-			c.conn = nil
+		if c.stream == stream {
+			c.stream = nil
 			c.authed = false
 		}
+		if c.conn == conn {
+			c.conn = nil
+		}
 		c.mu.Unlock()
+		_ = stream.CloseSend()
 		_ = conn.Close()
 	}()
 
@@ -144,10 +180,10 @@ func (c *Client) session(ctx context.Context) error {
 
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- c.writeLoop(sessionCtx, conn)
+		errCh <- c.writeLoop(sessionCtx, stream)
 	}()
 	go func() {
-		errCh <- c.readLoop(sessionCtx, conn)
+		errCh <- c.readLoop(sessionCtx, stream)
 	}()
 
 	if err := c.sendAuth(); err != nil {
@@ -214,39 +250,26 @@ func (c *Client) Nack(id, code, message string, applied int64) error {
 	return c.Send(f)
 }
 
-func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn) error {
-	ticker := time.NewTicker(25 * time.Second)
-	defer ticker.Stop()
+func (c *Client) writeLoop(ctx context.Context, stream agentv1.AgentControl_ConnectClient) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-c.closed:
 			return nil
-		case <-ticker.C:
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				return err
-			}
 		case f := <-c.sendCh:
-			raw, err := json.Marshal(f)
+			msg, err := frameToProto(f)
 			if err != nil {
 				continue
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+			if err := stream.Send(msg); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
-	_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-	conn.SetPongHandler(func(string) error {
-		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		return nil
-	})
+func (c *Client) readLoop(ctx context.Context, stream agentv1.AgentControl_ConnectClient) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -255,24 +278,19 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			return nil
 		default:
 		}
-		msgType, data, err := conn.ReadMessage()
+		msg, err := stream.Recv()
 		if err != nil {
 			return err
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		if msgType != websocket.TextMessage {
-			continue
-		}
-		frame, err := decodeFrame(data)
+		frame, err := protoToFrame(msg)
 		if err != nil {
-			log.WithField("err", err).Warn("agent invalid frame")
+			log.WithField("err", err).Warn("agent invalid grpc frame")
 			continue
 		}
 		if err := c.dispatch(frame); err != nil {
 			if isFatalAgentError(err) {
 				return err
 			}
-			// apply failures must not drop the connection
 			log.WithFields(log.Fields{"type": frame.Type, "id": frame.ID, "err": err}).Warn("agent handle failed")
 		}
 	}
@@ -301,7 +319,7 @@ func (c *Client) dispatch(frame Frame) error {
 		c.authed = true
 		cb := c.onAuthOK
 		c.mu.Unlock()
-		log.WithField("machine_id", c.cfg.MachineID).Info("agent wss authenticated")
+		log.WithField("machine_id", c.cfg.MachineID).Info("agent grpc authenticated")
 		if cb != nil {
 			cb()
 		}
@@ -327,8 +345,6 @@ func (c *Client) dispatch(frame Frame) error {
 	return h(frame)
 }
 
-// CheckAndBeginApply validates revision for config frames.
-// Returns (ok, shouldAckIdempotent).
 func (c *Client) CheckAndBeginApply(base, next int64) (ok bool, errCode, message string) {
 	applied := c.revision.Get()
 	if next > 0 && applied >= next {
@@ -342,4 +358,88 @@ func (c *Client) CheckAndBeginApply(base, next int64) (ok bool, errCode, message
 
 func (c *Client) CommitRevision(rev int64) {
 	c.revision.Set(rev)
+}
+
+func frameToProto(f Frame) (*agentv1.AgentFrame, error) {
+	payload := f.Payload
+	if len(payload) == 0 {
+		payload = []byte("{}")
+	}
+	return &agentv1.AgentFrame{
+		V:           int32(f.V),
+		Type:        f.Type,
+		Id:          f.ID,
+		Ts:          f.TS,
+		PayloadJson: string(payload),
+	}, nil
+}
+
+func protoToFrame(msg *agentv1.PanelFrame) (Frame, error) {
+	if msg == nil {
+		return Frame{}, fmt.Errorf("nil panel frame")
+	}
+	if int(msg.V) != ProtocolVersion && msg.V != 0 {
+		return Frame{}, fmt.Errorf("unsupported protocol version: %d", msg.V)
+	}
+	if msg.Type == "" {
+		return Frame{}, fmt.Errorf("missing frame type")
+	}
+	payload := []byte(msg.PayloadJson)
+	if len(payload) == 0 {
+		payload = []byte("{}")
+	}
+	if !json.Valid(payload) {
+		return Frame{}, fmt.Errorf("invalid payload_json")
+	}
+	return Frame{
+		V:       ProtocolVersion,
+		Type:    msg.Type,
+		ID:      msg.Id,
+		TS:      msg.Ts,
+		Payload: payload,
+	}, nil
+}
+
+func resolveGrpcTarget(apiHost string, grpcPort int) (target string, useTLS bool, err error) {
+	host := strings.TrimSpace(apiHost)
+	if host == "" {
+		return "", false, fmt.Errorf("empty API host")
+	}
+	useTLS = true
+	plain := false
+	if strings.HasPrefix(host, "http://") {
+		useTLS = false
+		plain = true
+		host = strings.TrimPrefix(host, "http://")
+	} else if strings.HasPrefix(host, "https://") {
+		useTLS = true
+		host = strings.TrimPrefix(host, "https://")
+	} else if strings.HasPrefix(host, "grpc://") {
+		useTLS = false
+		plain = true
+		host = strings.TrimPrefix(host, "grpc://")
+	} else if strings.HasPrefix(host, "grpcs://") {
+		useTLS = true
+		host = strings.TrimPrefix(host, "grpcs://")
+	}
+	host = strings.TrimRight(host, "/")
+	// strip path if present
+	if i := strings.Index(host, "/"); i >= 0 {
+		host = host[:i]
+	}
+	h, p, splitErr := net.SplitHostPort(host)
+	if splitErr == nil {
+		// already has port — if it's the panel HTTP port, replace with grpc port
+		if p == "80" || p == "443" || p == "3000" || p == "4430" {
+			if grpcPort <= 0 {
+				grpcPort = 50051
+			}
+			return net.JoinHostPort(h, fmt.Sprintf("%d", grpcPort)), useTLS && !plain, nil
+		}
+		return host, useTLS && !plain, nil
+	}
+	if grpcPort <= 0 {
+		grpcPort = 50051
+	}
+	return net.JoinHostPort(host, fmt.Sprintf("%d", grpcPort)), useTLS && !plain, nil
 }

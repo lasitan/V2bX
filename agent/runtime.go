@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,17 +18,20 @@ import (
 )
 
 type Runtime struct {
-	cfg           conf.AgentConfig
-	core          vCore.Core
-	client        *apiagent.Client
-	startedAt     time.Time
-	mu            sync.Mutex
-	mode          string
-	nodes         map[int]*managedNode
-	baseConfig    apiagent.BaseConfig
-	options       conf.Options
-	onCoreRestart func() error
-	onAuthed      func()
+	cfg               conf.AgentConfig
+	core              vCore.Core
+	client            *apiagent.Client
+	startedAt         time.Time
+	mu                sync.Mutex
+	mode              string
+	nodes             map[int]*managedNode
+	baseConfig        apiagent.BaseConfig
+	options           conf.Options
+	onCoreRestart     func() error
+	onAuthed          func()
+	lastTrafficReport time.Time
+	sys               *sysSampler
+	agentVersion      string
 }
 
 type managedNode struct {
@@ -60,18 +64,22 @@ func NewRuntime(cfg conf.AgentConfig, core vCore.Core, localOpts conf.Options) *
 		opts.Core = "sing"
 	}
 	r := &Runtime{
-		cfg:       cfg,
-		core:      core,
-		startedAt: time.Now(),
-		mode:      "normal",
-		nodes:     make(map[int]*managedNode),
-		options:   opts,
+		cfg:          cfg,
+		core:         core,
+		startedAt:    time.Now(),
+		mode:         "normal",
+		nodes:        make(map[int]*managedNode),
+		options:      opts,
+		sys:          newSysSampler(),
+		agentVersion: envOr("V2BX_AGENT_VERSION", "0.4.0-grpc"),
 	}
 	r.client = apiagent.NewClient(apiagent.ClientConfig{
 		APIHost:   cfg.APIHost,
 		MachineID: cfg.MachineID,
 		Token:     cfg.Token,
 		Path:      cfg.Path,
+		GrpcPort:  cfg.GrpcPort,
+		Insecure:  cfg.Insecure,
 	}, apiagent.NewRevisionStore(0))
 	r.client.SetOnAuthOK(func() {
 		if r.onAuthed != nil {
@@ -86,7 +94,7 @@ func (r *Runtime) SetCoreRestarter(fn func() error) {
 	r.onCoreRestart = fn
 }
 
-// SetOnAuthed runs after each successful WSS auth (e.g. persist Mode=wss).
+// SetOnAuthed runs after each successful gRPC auth (e.g. persist Mode=grpc).
 func (r *Runtime) SetOnAuthed(fn func()) {
 	r.onAuthed = fn
 }
@@ -101,7 +109,8 @@ func (r *Runtime) Run(ctx context.Context) error {
 	log.WithFields(log.Fields{
 		"machine_id": r.cfg.MachineID,
 		"api_host":   r.cfg.APIHost,
-	}).Info("agent wss v2 control plane starting")
+		"grpc_port":  r.cfg.GrpcPort,
+	}).Info("agent grpc v2 control plane starting")
 	return r.client.Run(ctx)
 }
 
@@ -489,11 +498,14 @@ func (r *Runtime) ReportTraffic(nodeID int, items []panel.UserTraffic) error {
 	if len(items) == 0 {
 		return nil
 	}
-	payload := apiagent.TrafficPayload{
-		strconv.Itoa(nodeID): make(map[string][]int64, len(items)),
-	}
+	nodeMap := make(map[string][]int64, len(items))
 	for _, it := range items {
-		payload[strconv.Itoa(nodeID)][strconv.Itoa(it.UID)] = []int64{it.Upload, it.Download}
+		nodeMap[strconv.Itoa(it.UID)] = []int64{it.Upload, it.Download}
+	}
+	payload := map[string]any{
+		"nodes": map[string]any{
+			strconv.Itoa(nodeID): nodeMap,
+		},
 	}
 	f, err := apiagent.NewReportFrame(apiagent.TypeTraffic, "", payload)
 	if err != nil {
@@ -502,7 +514,8 @@ func (r *Runtime) ReportTraffic(nodeID int, items []panel.UserTraffic) error {
 	return r.client.Send(f)
 }
 
-func (r *Runtime) ReportAlive(nodeID int, online map[int][]string) error {
+// ReportUserAlive reports per-user online IPs (panel type user_alive).
+func (r *Runtime) ReportUserAlive(nodeID int, online map[int][]string) error {
 	if len(online) == 0 {
 		return nil
 	}
@@ -510,12 +523,43 @@ func (r *Runtime) ReportAlive(nodeID int, online map[int][]string) error {
 	for uid, ips := range online {
 		inner[strconv.Itoa(uid)] = ips
 	}
-	payload := apiagent.AlivePayload{
-		strconv.Itoa(nodeID): inner,
+	payload := map[string]any{
+		"nodes": map[string]any{
+			strconv.Itoa(nodeID): inner,
+		},
 	}
-	f, err := apiagent.NewReportFrame(apiagent.TypeAlive, "", payload)
+	f, err := apiagent.NewReportFrame(apiagent.TypeUserAlive, "", payload)
 	if err != nil {
 		return err
 	}
 	return r.client.Send(f)
+}
+
+// ReportAlive keeps the old name as an alias for user online reporting.
+func (r *Runtime) ReportAlive(nodeID int, online map[int][]string) error {
+	return r.ReportUserAlive(nodeID, online)
+}
+
+// ReportMachineAlive sends host cpu/mem/bandwidth to the panel (type alive).
+func (r *Runtime) ReportMachineAlive() error {
+	r.mu.Lock()
+	idle := r.mode == "drain" || r.mode == "maintenance"
+	ver := r.agentVersion
+	r.mu.Unlock()
+	if r.sys == nil {
+		r.sys = newSysSampler()
+	}
+	metrics := r.sys.Snapshot(ver, idle)
+	f, err := apiagent.NewReportFrame(apiagent.TypeAlive, "", metrics)
+	if err != nil {
+		return err
+	}
+	return r.client.Send(f)
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
 }

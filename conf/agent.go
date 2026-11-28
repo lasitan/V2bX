@@ -7,25 +7,25 @@ import (
 )
 
 const (
-	AgentModeAuto = "auto" // probe WSS once; on success lock to wss; else UniProxy HTTP
-	AgentModeWSS  = "wss"  // Agent WSS only; never fall back to UniProxy HTTP
-	AgentModeHTTP = "http" // force UniProxy
+	AgentModeAuto = "auto" // probe gRPC once; on success lock to grpc
+	AgentModeGRPC = "grpc" // Agent gRPC only; never fall back to UniProxy HTTP
+	AgentModeWSS  = "wss"  // legacy alias → grpc
+	AgentModeHTTP = "http" // legacy; refused — HTTP control plane removed
 )
 
-// AgentConfig controls Agent WSS v2 vs UniProxy HTTP.
+// AgentConfig controls Agent gRPC control plane.
 //
-// After a successful WSS auth, the running process persists Mode=wss and removes
+// After a successful gRPC auth, the running process persists Mode=grpc and removes
 // Nodes from the config file — panel-owned fields must not remain as local entries.
-//
-// Local config while on WSS should only keep Log / Cores / Agent credentials.
-// Node listen/protocol/users/certs come from panel snapshot/pushes.
 type AgentConfig struct {
 	Enabled   bool   `json:"Enabled"`
-	Mode      string `json:"Mode"` // auto | wss | http
+	Mode      string `json:"Mode"` // auto | grpc | wss(legacy) | http(rejected)
 	APIHost   string `json:"ApiHost"`
 	MachineID int    `json:"MachineID"`
 	Token     string `json:"Token"`
-	Path      string `json:"Path"`
+	Path      string `json:"Path"` // legacy
+	GrpcPort  int    `json:"GrpcPort"`
+	Insecure  bool   `json:"Insecure"`
 	Core      string `json:"Core"`
 	CoreName  string `json:"CoreName"`
 
@@ -33,15 +33,19 @@ type AgentConfig struct {
 	ProbeTimeoutSec int `json:"ProbeTimeoutSec"`
 }
 
-// ResolvedMode returns normalized mode.
+// ResolvedMode returns normalized mode. wss→grpc; http is kept only so detect can refuse it.
 func (a AgentConfig) ResolvedMode() string {
 	m := strings.ToLower(strings.TrimSpace(a.Mode))
 	switch m {
-	case AgentModeWSS, AgentModeHTTP, AgentModeAuto:
-		return m
+	case AgentModeGRPC, AgentModeWSS:
+		return AgentModeGRPC
+	case AgentModeHTTP:
+		return AgentModeHTTP
+	case AgentModeAuto:
+		return AgentModeAuto
 	default:
 		if a.Enabled {
-			return AgentModeWSS
+			return AgentModeGRPC
 		}
 		return AgentModeAuto
 	}
@@ -53,11 +57,13 @@ func (a AgentConfig) HasProbeCredentials() bool {
 }
 
 // NormalizeAgent fills Agent fields from Nodes/Cores/env for first-time upgrade.
-// Nodes are only a bootstrap source; once Mode=wss is persisted they are removed.
 func (p *Conf) NormalizeAgent() {
 	a := &p.AgentConfig
 	if a.Path == "" {
 		a.Path = "/api/agent/ws"
+	}
+	if a.GrpcPort <= 0 {
+		a.GrpcPort = 50051
 	}
 	if a.ProbeTimeoutSec <= 0 {
 		a.ProbeTimeoutSec = 5
@@ -102,21 +108,23 @@ func (p *Conf) NormalizeAgent() {
 			a.Token = v
 		}
 	}
-	// Bootstrap only: candidate machine id from first NodeID when upgrading old configs.
 	if a.MachineID <= 0 && first != nil && first.ApiConfig.NodeID > 0 {
 		a.MachineID = first.ApiConfig.NodeID
 	}
 
 	if strings.TrimSpace(a.Mode) == "" {
 		if a.Enabled {
-			a.Mode = AgentModeWSS
+			a.Mode = AgentModeGRPC
 		} else {
 			a.Mode = AgentModeAuto
 		}
 	}
+	// normalize legacy wss → grpc
+	if strings.EqualFold(strings.TrimSpace(a.Mode), AgentModeWSS) {
+		a.Mode = AgentModeGRPC
+	}
 }
 
-// MachineIDCandidates returns IDs to try during WSS auth probe.
 func (p *Conf) MachineIDCandidates() []int {
 	seen := map[int]struct{}{}
 	var out []int
@@ -137,8 +145,6 @@ func (p *Conf) MachineIDCandidates() []int {
 	return out
 }
 
-// AgentLocalOptions returns machine-local Options that are NOT panel-owned.
-// Protocol / users / cert material must come from the panel over WSS.
 func (p *Conf) AgentLocalOptions() Options {
 	return Options{
 		ListenIP:   "0.0.0.0",
@@ -149,8 +155,6 @@ func (p *Conf) AgentLocalOptions() Options {
 	}
 }
 
-// DefaultNodeOptions returns a template Options from the first legacy node, or safe defaults.
-// Used only by UniProxy HTTP path.
 func (p *Conf) DefaultNodeOptions() Options {
 	if len(p.NodeConfig) > 0 {
 		return p.NodeConfig[0].Options

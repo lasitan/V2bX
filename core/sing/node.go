@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 
 	"github.com/InazumaV/V2bX/api/panel"
+	"github.com/InazumaV/V2bX/common/camouflage"
 	"github.com/InazumaV/V2bX/conf"
 	"github.com/sagernet/sing-box/option"
 	F "github.com/sagernet/sing/common/format"
@@ -38,8 +39,9 @@ type HttpRequest struct {
 }
 
 type WsNetworkConfig struct {
-	Path    string            `json:"path"`
-	Headers map[string]string `json:"headers"`
+	Path       string              `json:"path"`
+	Headers    map[string]string   `json:"headers"`
+	Camouflage *camouflage.Config  `json:"camouflage"`
 }
 
 type GrpcNetworkConfig struct {
@@ -402,12 +404,13 @@ func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 		return err
 	}
 	var (
-		needWsMux   bool
-		wsListenIP  string
-		wsPort      uint16
-		wsHost      string
-		wsPath      string
-		wsBackend   string
+		needWsMux  bool
+		wsListenIP string
+		wsPort     uint16
+		wsHost     string
+		wsPath     string
+		wsBackend  string
+		wsCamo     *camouflage.Config
 	)
 	if info.Type == "vless" {
 		o, ok := c.Options.(*option.VLESSInboundOptions)
@@ -440,6 +443,15 @@ func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 			if wsHost == "" {
 				// fallback to panel common host if transport header not present
 				wsHost = info.Common.Host
+			}
+			if len(info.Common.NetworkSettings) != 0 {
+				var wsNet WsNetworkConfig
+				if err := json.Unmarshal(info.Common.NetworkSettings, &wsNet); err == nil && wsNet.Camouflage != nil {
+					wsCamo = wsNet.Camouflage
+				}
+			}
+			if wsCamo == nil {
+				wsCamo = &camouflage.Config{Type: "string"}
 			}
 		}
 		if needWsMux {
@@ -491,7 +503,7 @@ func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 		return fmt.Errorf("add inbound error: %s", err)
 	}
 	if needWsMux {
-		if err := b.wsMux.Register(tag, wsListenIP, wsPort, wsHost, wsPath, wsBackend); err != nil {
+		if err := b.wsMux.Register(tag, wsListenIP, wsPort, wsHost, wsPath, wsBackend, wsCamo); err != nil {
 			_ = in.Remove(tag)
 			return err
 		}

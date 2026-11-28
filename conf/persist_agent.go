@@ -8,12 +8,12 @@ import (
 	"strings"
 )
 
-// PersistAgentControlPlane locks the local config onto Agent WSS:
-//   - Agent.Mode = wss
-//   - writes ApiHost / MachineID / Token / Path / Core used for reconnect
+// PersistAgentControlPlane locks the local config onto Agent gRPC:
+//   - Agent.Mode = grpc
+//   - writes ApiHost / MachineID / Token / GrpcPort / Core used for reconnect
 //   - removes Nodes (panel-owned fields must not stay as local config entries)
 //
-// Idempotent: no-op when already Mode=wss, credentials match, and Nodes is absent/empty.
+// Idempotent: no-op when already Mode=grpc, credentials match, and Nodes is absent/empty.
 func PersistAgentControlPlane(path string, a AgentConfig) error {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -24,6 +24,9 @@ func PersistAgentControlPlane(path string, a AgentConfig) error {
 	}
 	if a.Path == "" {
 		a.Path = "/api/agent/ws"
+	}
+	if a.GrpcPort <= 0 {
+		a.GrpcPort = 50051
 	}
 
 	raw, err := os.ReadFile(path)
@@ -41,11 +44,15 @@ func PersistAgentControlPlane(path string, a AgentConfig) error {
 	if ar, ok := root["Agent"]; ok && len(ar) > 0 {
 		_ = json.Unmarshal(ar, &existing)
 	}
-	if strings.ToLower(strings.TrimSpace(existing.Mode)) != AgentModeWSS ||
+	existingMode := strings.ToLower(strings.TrimSpace(existing.Mode))
+	if existingMode == AgentModeWSS {
+		existingMode = AgentModeGRPC
+	}
+	if existingMode != AgentModeGRPC ||
 		existing.APIHost != a.APIHost ||
 		existing.MachineID != a.MachineID ||
 		existing.Token != a.Token ||
-		(existing.Path != "" && existing.Path != a.Path) {
+		(existing.GrpcPort > 0 && a.GrpcPort > 0 && existing.GrpcPort != a.GrpcPort) {
 		needWrite = true
 	}
 	if nodesRaw, ok := root["Nodes"]; ok {
@@ -65,11 +72,12 @@ func PersistAgentControlPlane(path string, a AgentConfig) error {
 	}
 
 	agentObj := map[string]any{
-		"Mode":      AgentModeWSS,
+		"Mode":      AgentModeGRPC,
 		"ApiHost":   a.APIHost,
 		"MachineID": a.MachineID,
 		"Token":     a.Token,
-		"Path":      a.Path,
+		"GrpcPort":  a.GrpcPort,
+		"Insecure":  a.Insecure,
 	}
 	if a.Core != "" {
 		agentObj["Core"] = a.Core

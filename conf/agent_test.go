@@ -35,8 +35,11 @@ func TestNormalizeAgentInheritsFromNodes(t *testing.T) {
 	if c.AgentConfig.Path != "/api/agent/ws" {
 		t.Fatalf("Path=%q", c.AgentConfig.Path)
 	}
-	if c.AgentConfig.ResolvedMode() != AgentModeWSS {
+	if c.AgentConfig.ResolvedMode() != AgentModeGRPC {
 		t.Fatalf("mode=%q", c.AgentConfig.ResolvedMode())
+	}
+	if c.AgentConfig.GrpcPort != 50051 {
+		t.Fatalf("GrpcPort=%d", c.AgentConfig.GrpcPort)
 	}
 }
 

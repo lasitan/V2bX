@@ -19,11 +19,12 @@
     }
   ],
   "Agent": {
-    "Mode": "auto",
+    "Mode": "grpc",
     "ApiHost": "https://panel.example.com",
     "MachineID": 1,
     "Token": "replace-with-agent-token",
-    "Path": "/api/agent/ws",
+    "GrpcPort": 50051,
+    "Insecure": false,
     "ProbeTimeoutSec": 5,
     "Core": "sing"
   }

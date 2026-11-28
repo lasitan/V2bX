@@ -2,14 +2,15 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/tls"
 	"fmt"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
-	"github.com/gorilla/websocket"
+	agentv1 "github.com/InazumaV/V2bX/api/grpcagent/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type ProbeResult struct {
@@ -18,36 +19,51 @@ type ProbeResult struct {
 	Reason    string
 }
 
-// ProbeAuth dials Agent WSS and performs one auth round-trip.
-// timeout should be short (e.g. 5s) for startup detection.
+// ProbeAuth dials Agent gRPC Connect and performs one auth round-trip.
 func ProbeAuth(ctx context.Context, cfg ClientConfig, timeout time.Duration) ProbeResult {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	if cfg.Path == "" {
-		cfg.Path = "/api/agent/ws"
+	if cfg.GrpcPort <= 0 {
+		cfg.GrpcPort = 50051
 	}
 	if strings.TrimSpace(cfg.APIHost) == "" || cfg.MachineID <= 0 || strings.TrimSpace(cfg.Token) == "" {
 		return ProbeResult{Reason: "missing api_host/machine_id/token"}
 	}
 
-	wsURL, err := buildWSURL(cfg.APIHost, cfg.Path)
+	target, useTLS, err := resolveGrpcTarget(cfg.APIHost, cfg.GrpcPort)
 	if err != nil {
 		return ProbeResult{Reason: err.Error()}
 	}
 
-	dialer := websocket.Dialer{
-		HandshakeTimeout: timeout,
-		Proxy:            http.ProxyFromEnvironment,
-	}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	conn, _, err := dialer.DialContext(probeCtx, wsURL, nil)
+	var dialOpts []grpc.DialOption
+	if useTLS && !cfg.Insecure {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			MinVersion: tls.VersionTLS12,
+		})))
+	} else if useTLS && cfg.Insecure {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS12,
+		})))
+	} else {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+
+	conn, err := grpc.NewClient(target, dialOpts...)
 	if err != nil {
 		return ProbeResult{Reason: "dial: " + err.Error()}
 	}
 	defer conn.Close()
+
+	stream, err := agentv1.NewAgentControlClient(conn).Connect(probeCtx)
+	if err != nil {
+		return ProbeResult{Reason: "connect: " + err.Error()}
+	}
+	defer stream.CloseSend()
 
 	authFrame, err := newFrame(TypeAuth, "probe-auth", AuthPayload{
 		MachineID: cfg.MachineID,
@@ -56,22 +72,20 @@ func ProbeAuth(ctx context.Context, cfg ClientConfig, timeout time.Duration) Pro
 	if err != nil {
 		return ProbeResult{Reason: err.Error()}
 	}
-	raw, _ := json.Marshal(authFrame)
-	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
-	if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+	msg, err := frameToProto(authFrame)
+	if err != nil {
+		return ProbeResult{Reason: err.Error()}
+	}
+	if err := stream.Send(msg); err != nil {
 		return ProbeResult{Reason: "write auth: " + err.Error()}
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	for {
-		msgType, data, err := conn.ReadMessage()
+		resp, err := stream.Recv()
 		if err != nil {
 			return ProbeResult{Reason: "read: " + err.Error()}
 		}
-		if msgType != websocket.TextMessage {
-			continue
-		}
-		frame, err := decodeFrame(data)
+		frame, err := protoToFrame(resp)
 		if err != nil {
 			continue
 		}
@@ -87,34 +101,18 @@ func ProbeAuth(ctx context.Context, cfg ClientConfig, timeout time.Duration) Pro
 			}
 			return ProbeResult{Reason: "auth_fail: " + msg}
 		default:
-			// ignore unrelated frames before auth completes
 		}
 	}
 }
 
+// buildWSURL kept for tests / legacy helpers.
 func buildWSURL(apiHost, path string) (string, error) {
 	host := strings.TrimSpace(apiHost)
 	if host == "" {
 		return "", fmt.Errorf("empty API host")
 	}
-	u, err := url.Parse(host)
-	if err != nil {
-		return "", err
-	}
-	switch u.Scheme {
-	case "https":
-		u.Scheme = "wss"
-	case "http":
-		u.Scheme = "ws"
-	case "wss", "ws":
-	default:
-		return "", fmt.Errorf("unsupported scheme: %s", u.Scheme)
-	}
 	if path == "" {
 		path = "/api/agent/ws"
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + path
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String(), nil
+	return host + path, nil
 }

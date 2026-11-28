@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/InazumaV/V2bX/api/grpcagent/v1;agentv1";
+
+// AgentControl is the sole panel↔node control plane (replaces UniProxy HTTP and Agent WSS).
+service AgentControl {
+  // Connect is a long-lived bidirectional stream. First AgentFrame must be type=auth.
+  rpc Connect(stream AgentFrame) returns (stream PanelFrame);
+}
+
+// AgentFrame is node → panel (uplink).
+message AgentFrame {
+  int32 v = 1;              // protocol version, must be 2
+  string type = 2;          // auth | traffic | user_alive | user_online | alive | ack | nack | ...
+  string id = 3;            // correlation id (optional)
+  int64 ts = 4;             // unix seconds
+  string payload_json = 5;  // UTF-8 JSON object (same shapes as Agent WSS v2)
+}
+
+// PanelFrame is panel → node (downlink).
+message PanelFrame {
+  int32 v = 1;
+  string type = 2;          // auth_ok | auth_fail | snapshot | users_push | config_push | ...
+  string id = 3;
+  int64 ts = 4;
+  string payload_json = 5;
+}

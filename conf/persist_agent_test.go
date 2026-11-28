@@ -53,7 +53,7 @@ func TestPersistAgentControlPlaneRemovesNodes(t *testing.T) {
 	if err := json.Unmarshal(root["Agent"], &agent); err != nil {
 		t.Fatal(err)
 	}
-	if agent.Mode != AgentModeWSS {
+	if agent.Mode != AgentModeGRPC {
 		t.Fatalf("Mode=%q", agent.Mode)
 	}
 	if agent.MachineID != 12 || agent.Token != "agent-token" {

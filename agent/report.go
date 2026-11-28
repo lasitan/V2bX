@@ -9,7 +9,13 @@ import (
 
 func (r *Runtime) StartReporter(ctx context.Context) {
 	go func() {
-		ticker := time.NewTicker(60 * time.Second)
+		// Warm up sys sampler so the first published speeds/cpu are meaningful.
+		if r.sys == nil {
+			r.sys = newSysSampler()
+		}
+		_ = r.sys.Snapshot(r.agentVersion, false)
+
+		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -37,30 +43,52 @@ func (r *Runtime) reportOnce() {
 	}
 	r.mu.Unlock()
 	if interval <= 0 {
-		interval = 60
+		interval = 1
 	}
-	_ = interval
 
+	now := time.Now()
+
+	// Host metrics every second: memory + realtime bandwidth (+ cpu).
+	if err := r.ReportMachineAlive(); err != nil {
+		log.WithField("err", err).Debug("agent machine alive report failed")
+	}
+
+	// Traffic paced by push_interval.
+	if r.lastTrafficReport.IsZero() || now.Sub(r.lastTrafficReport) >= time.Duration(interval)*time.Second {
+		r.lastTrafficReport = now
+		for _, n := range nodes {
+			traffic, err := r.core.GetUserTrafficSlice(n.tag, true)
+			if err != nil {
+				log.WithFields(log.Fields{"tag": n.tag, "err": err}).Warn("agent traffic collect failed")
+				continue
+			}
+			if len(traffic) == 0 {
+				continue
+			}
+			if err := r.ReportTraffic(n.snap.ID, traffic); err != nil {
+				log.WithFields(log.Fields{"node_id": n.snap.ID, "err": err}).Warn("agent traffic report failed")
+			}
+		}
+	}
+
+	// User online devices every second.
 	for _, n := range nodes {
-		traffic, err := r.core.GetUserTrafficSlice(n.tag, true)
-		if err != nil {
-			log.WithFields(log.Fields{"tag": n.tag, "err": err}).Warn("agent traffic collect failed")
+		if n.limiter == nil {
 			continue
 		}
-		if err := r.ReportTraffic(n.snap.ID, traffic); err != nil {
-			log.WithFields(log.Fields{"node_id": n.snap.ID, "err": err}).Warn("agent traffic report failed")
+		online, err := n.limiter.GetOnlineDevice()
+		if err != nil || online == nil {
+			continue
 		}
-		if n.limiter != nil {
-			online, err := n.limiter.GetOnlineDevice()
-			if err == nil && online != nil {
-				byUID := make(map[int][]string)
-				for _, u := range *online {
-					byUID[u.UID] = append(byUID[u.UID], u.IP)
-				}
-				if err := r.ReportAlive(n.snap.ID, byUID); err != nil {
-					log.WithFields(log.Fields{"node_id": n.snap.ID, "err": err}).Warn("agent alive report failed")
-				}
-			}
+		byUID := make(map[int][]string)
+		for _, u := range *online {
+			byUID[u.UID] = append(byUID[u.UID], u.IP)
+		}
+		if len(byUID) == 0 {
+			continue
+		}
+		if err := r.ReportUserAlive(n.snap.ID, byUID); err != nil {
+			log.WithFields(log.Fields{"node_id": n.snap.ID, "err": err}).Warn("agent user alive report failed")
 		}
 	}
 }

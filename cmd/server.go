@@ -11,7 +11,6 @@ import (
 	"github.com/InazumaV/V2bX/conf"
 	vCore "github.com/InazumaV/V2bX/core"
 	"github.com/InazumaV/V2bX/limiter"
-	"github.com/InazumaV/V2bX/node"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 )
@@ -77,91 +76,45 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	}
 	log.Info("Core ", vc.Type(), " started")
 
-	agentMode := detectAgentMode(c, config)
+	if !detectAgentMode(c, config) {
+		log.Error("UniProxy HTTP node mode is removed; configure Agent.ApiHost/MachineID/Token for gRPC")
+		_ = vc.Close()
+		return
+	}
 
-	var nodes *node.Node
 	var runtime *agent.Runtime
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if agentMode {
-		runtime = agent.NewRuntime(c.AgentConfig, vc, c.AgentLocalOptions())
-		runtime.SetCoreRestarter(func() error {
-			return restartCoreForAgent(c, &vc, runtime)
-		})
-		runtime.SetOnAuthed(func() {
-			c.AgentConfig.Mode = conf.AgentModeWSS
-			persistAgentLock(config, c.AgentConfig)
-		})
-		runtime.StartReporter(ctx)
-		go func() {
-			if runErr := runtime.Run(ctx); runErr != nil && ctx.Err() == nil {
-				log.WithField("err", runErr).Error("agent wss stopped")
-			}
-		}()
-		log.WithFields(log.Fields{
-			"machine_id": c.AgentConfig.MachineID,
-			"api_host":   c.AgentConfig.APIHost,
-			"mode":       c.AgentConfig.ResolvedMode(),
-		}).Info("Agent WSS v2 enabled (panel is source of truth; UniProxy HTTP off)")
-	} else {
-		nodes = node.New()
-		err = nodes.Start(c.NodeConfig, vc)
-		if err != nil {
-			log.WithField("err", err).Error("Run nodes failed")
-			_ = vc.Close()
-			return
+	runtime = agent.NewRuntime(c.AgentConfig, vc, c.AgentLocalOptions())
+	runtime.SetCoreRestarter(func() error {
+		return restartCoreForAgent(c, &vc, runtime)
+	})
+	runtime.SetOnAuthed(func() {
+		c.AgentConfig.Mode = conf.AgentModeGRPC
+		persistAgentLock(config, c.AgentConfig)
+	})
+	runtime.StartReporter(ctx)
+	go func() {
+		if runErr := runtime.Run(ctx); runErr != nil && ctx.Err() == nil {
+			log.WithField("err", runErr).Error("agent grpc stopped")
 		}
-		log.Info("Nodes started")
-	}
+	}()
+	log.WithFields(log.Fields{
+		"machine_id": c.AgentConfig.MachineID,
+		"api_host":   c.AgentConfig.APIHost,
+		"grpc_port":  c.AgentConfig.GrpcPort,
+		"mode":       c.AgentConfig.ResolvedMode(),
+	}).Info("Agent gRPC v2 enabled (panel is source of truth; UniProxy HTTP removed)")
 
-	xdns := os.Getenv("XRAY_DNS_PATH")
-	sdns := os.Getenv("SING_DNS_PATH")
-	if watch && !agentMode {
-		err = c.Watch(config, xdns, sdns, func() {
-			nodes.Close()
-			err = vc.Close()
-			if err != nil {
-				log.WithField("err", err).Error("Restart node failed")
-				return
-			}
-			vc, err = vCore.NewCore(c.CoresConfig)
-			if err != nil {
-				log.WithField("err", err).Error("New core failed")
-				return
-			}
-			err = vc.Start()
-			if err != nil {
-				log.WithField("err", err).Error("Start core failed")
-				return
-			}
-			log.Info("Core ", vc.Type(), " restarted")
-			err = nodes.Start(c.NodeConfig, vc)
-			if err != nil {
-				log.WithField("err", err).Error("Run nodes failed")
-				return
-			}
-			log.Info("Nodes restarted")
-		})
-		if err != nil {
-			log.WithField("err", err).Error("start watch failed")
-			nodes.Close()
-			_ = vc.Close()
-			return
-		}
-	}
+	_ = watch // config watch for UniProxy HTTP removed; panel pushes via gRPC
 
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1)
 	for {
 		sig := <-osSignals
 		if sig == syscall.SIGUSR1 {
-			var restartErr error
-			if agentMode {
-				restartErr = restartCoreForAgent(c, &vc, runtime)
-			} else {
-				restartErr = restartCoreOnly(c, &vc, nodes)
-			}
+			restartErr := restartCoreForAgent(c, &vc, runtime)
 			writeDNSFlushResult(dnsFlushResultPath, restartErr)
 			if restartErr != nil {
 				log.WithField("err", restartErr).Warn("Core-only restart failed")
@@ -180,9 +133,6 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		defer close(shutdownDone)
 		if runtime != nil {
 			runtime.Close()
-		}
-		if nodes != nil {
-			nodes.Close()
 		}
 		_ = vc.Close()
 	}()
